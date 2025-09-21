@@ -1,0 +1,1350 @@
+
+================================================================================
+SCRIPT PRINCIPAL DEL JUEGO (SERVIDOR)
+-- Este script debe ser colocado en ServerScriptService.
+================================================================================
+]]
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Debris = game:GetService("Debris")
+local StarterPlayer = game:GetService("StarterPlayer")
+local Workspace = game:GetService("Workspace")
+local RunService = game:GetService("RunService")
+local MarketplaceService = game:GetService("MarketplaceService")
+local Lighting = game:GetService("Lighting")
+
+-- ====== CONFIG ======
+local ROOM_SIZE_X = 80
+local ROOM_SIZE_Z = 80
+local ROOM_HEIGHT = 20
+local PIXEL_SIZE = 0.5
+local GRID_W = 32
+local GRID_H = 32
+local ROUND_TIME = 10 * 60
+local MIN_PLAYERS_TO_START = 2
+local DEV_PRODUCT_ID = 12345678
+local QUESTIONS_TO_WIN = 10
+
+-- Sonidos / Música
+local LOBBY_MUSIC_ID = "rbxassetid://119936139925486"
+local STEP_SOUND_ID = "rbxassetid://1292194857"
+local GAME_START_SOUND_ID = "rbxassetid://6340682595"
+local BIWA_SOUND_ID = "rbxassetid://99345026012988" 
+local FLOOR_OPEN_SOUND_ID = "rbxassetid://12030206107"
+
+-- ====== REMOTES (AÑADIDOS Y CORREGIDOS) ======
+-- Se eliminan los remotos de dibujo y votación, se agregan los de Quiz.
+local remotesFolder = ReplicatedStorage:FindFirstChild("QuizRemotes")
+if remotesFolder then remotesFolder:Destroy() end
+remotesFolder = Instance.new("Folder", ReplicatedStorage)
+remotesFolder.Name = "QuizRemotes"
+
+local PromptPurchase = Instance.new("RemoteEvent", remotesFolder)
+PromptPurchase.Name = "PromptPurchase"
+local PlayIntroAnimation = Instance.new("RemoteEvent", remotesFolder)
+PlayIntroAnimation.Name = "PlayIntroAnimation"
+local ControlMusic = Instance.new("RemoteEvent", remotesFolder)
+ControlMusic.Name = "ControlMusic"
+local PlayGlobalSound = Instance.new("RemoteEvent", remotesFolder)
+PlayGlobalSound.Name = "PlayGlobalSound"
+
+-- NUEVOS remotos para el juego de quiz
+local StartQuizSession = Instance.new("RemoteEvent", remotesFolder)
+StartQuizSession.Name = "StartQuizSession"
+local ShowQuestion = Instance.new("RemoteEvent", remotesFolder)
+ShowQuestion.Name = "ShowQuestion"
+local SubmitAnswer = Instance.new("RemoteEvent", remotesFolder)
+SubmitAnswer.Name = "SubmitAnswer"
+local QuizResult = Instance.new("RemoteEvent", remotesFolder)
+QuizResult.Name = "QuizResult"
+local EndQuiz = Instance.new("RemoteEvent", remotesFolder)
+EndQuiz.Name = "EndQuiz"
+
+-- ====== MODELOS ======
+local rootName = "QuizGame"
+if Workspace:FindFirstChild(rootName) then Workspace[rootName]:Destroy() end
+local rootModel = Instance.new("Model", Workspace)
+rootModel.Name = rootName
+local roomModel = Instance.new("Model", rootModel)
+roomModel.Name = "Room"
+local displayModel = Instance.new("Model", rootModel)
+displayModel.Name = "Blackboard"
+local top3Model = Instance.new("Model", rootModel)
+top3Model.Name = "Top3Display"
+local panelModel = Instance.new("Model", rootModel)
+panelModel.Name = "PanelArea"
+local detectorModel = Instance.new("Folder", rootModel)
+detectorModel.Name = "Detectors"
+local timerModel = Instance.new("Model", rootModel)
+timerModel.Name = "GameTimer"
+local leaderboardModel = Instance.new("Model", rootModel)
+leaderboardModel.Name = "LeaderboardDisplay"
+local quizRoomsModel = Instance.new("Model", rootModel)
+quizRoomsModel.Name = "Classrooms"
+local lobbySpawnLocation = Vector3.new(0, 5, 0)
+
+-- ====== LIGHTING (elimina "neblina") ======
+Lighting.FogStart = 1e6
+Lighting.FogEnd = 1e6
+Lighting.Brightness = 2
+Lighting.Ambient = Color3.fromRGB(200, 200, 210)
+Lighting.OutdoorAmbient = Color3.fromRGB(180, 180, 200)
+for _, child in pairs(Lighting:GetChildren()) do
+    if child:IsA("BloomEffect") or child:IsA("BlurEffect") or child:IsA("SunRaysEffect") or child:IsA("ColorCorrectionEffect") or child:IsA("Atmosphere") then
+        child:Destroy()
+    end
+end
+
+-- ====== Leaderstats y bienvenida ======
+Players.PlayerAdded:Connect(function(player)
+    if not player:FindFirstChild("leaderstats") then
+        local s = Instance.new("Folder", player)
+        s.Name = "leaderstats"
+        local score = Instance.new("IntValue", s)
+        score.Name = "PreguntasCorrectas"
+        score.Value = 0
+        local coins = Instance.new("IntValue", s)
+        coins.Name = "Monedas"
+        coins.Value = 0
+    end
+    
+    player.CharacterAdded:Connect(function(char)
+        if player and player.Parent and player.Character and player.Character:FindFirstChild("HumanoidRootPart") then
+            PlayIntroAnimation:FireClient(player)
+        end
+    end)
+end)
+
+-- ====== UTIL: bloques pequeñitos ======
+local function createTinyBlock(pos, parent, colorName)
+    local p = Instance.new("Part")
+    p.Anchored = true
+    p.Size = Vector3.new(1, 1, 1)
+    p.Position = pos
+    p.TopSurface = Enum.SurfaceType.Smooth
+    p.BottomSurface = Enum.SurfaceType.Smooth
+    p.BrickColor = BrickColor.new(colorName or "Pastel light blue")
+    p.Parent = parent
+    return p
+end
+
+-- ====== Construcción del cuarto (LOBBY) ======
+local function buildFloorPattern()
+    local halfX = ROOM_SIZE_X / 2
+    local halfZ = ROOM_SIZE_Z / 2
+    local palette = {"Pastel light blue", "Pastel violet", "Pastel yellow", "Pastel orange", "Bright blue", "Bright green", "Hot pink", "Pastel brown"}
+    local idx = 1
+    for x = -halfX + 0.5, halfX - 0.5, 1 do
+        for z = -halfZ + 0.5, halfZ - 0.5, 1 do
+            createTinyBlock(Vector3.new(x, 1, z), roomModel, palette[idx])
+            idx = idx + 1
+            if idx > #palette then idx = 1 end
+        end
+        idx = ((idx + 4 - 1) % #palette) + 1
+    end
+end
+ 
+local function buildWallsAndPanel()
+    local halfX = ROOM_SIZE_X / 2
+    local halfZ = ROOM_SIZE_Z / 2
+    local bands = {"Pastel violet", "Pastel light blue", "Pastel yellow", "Pastel orange"}
+    for y = 2, ROOM_HEIGHT do
+        local colorName = bands[((y - 2) % #bands) + 1]
+        for x = -halfX + 0.5, halfX - 0.5, 1 do
+            createTinyBlock(Vector3.new(x, y, -halfZ + 0.5), roomModel, colorName)
+            createTinyBlock(Vector3.new(x, y, halfZ - 0.5), roomModel, colorName)
+        end
+        for z = -halfZ + 0.5, halfZ - 0.5, 1 do
+            createTinyBlock(Vector3.new(-halfX + 0.5, y, z), roomModel, colorName)
+            createTinyBlock(Vector3.new(halfX - 0.5, y, z), roomModel, colorName)
+        end
+    end
+    
+    local panel = Instance.new("Part", roomModel)
+    panel.Size = Vector3.new(12, 8, 0.6)
+    panel.Anchored = true
+    panel.Position = Vector3.new(0, 6, -(ROOM_SIZE_Z / 2) + 1)
+    panel.BrickColor = BrickColor.new("Pastel light blue")
+    panel.Name = "AvatarPanel"
+    local click = Instance.new("ClickDetector", panel)
+    click.MaxActivationDistance = 20
+    click.MouseClick:Connect(function(player)
+        if not player or not player.Parent then return end
+        
+        for _, m in pairs(panelModel:GetChildren()) do
+            if m:IsA("Model") and m.Name == ("PanelAvatar_" .. player.UserId) then m:Destroy() end
+        end
+        if player.Character then
+            local clone = player.Character:Clone()
+            clone.Name = "PanelAvatar_" .. player.UserId
+            for _, node in pairs(clone:GetDescendants()) do
+                if node:IsA("Script") or node:IsA("LocalScript") or node:IsA("ModuleScript") then node:Destroy() end
+                if node:IsA("Humanoid") then node:Destroy() end
+                if node:IsA("Tool") then node:Destroy() end
+            end
+            clone.Parent = panelModel
+            if not panelModel:FindFirstChild("AvatarPanelCenter") then
+                local pc = Instance.new("Part", panelModel)
+                pc.Name = "AvatarPanelCenter"
+                pc.Size = Vector3.new(0.2, 0.2, 0.2)
+                pc.Transparency = 1
+                pc.Anchored = true
+                pc.CFrame = panel.CFrame * CFrame.new(0, 2.2, 0.7)
+            end
+            local pc = panelModel:FindFirstChild("AvatarPanelCenter")
+            for _, part in pairs(clone:GetDescendants()) do
+                if part:IsA("BasePart") then
+                    part.Anchored = true
+                    part.CanCollide = false
+                    part.CFrame = pc.CFrame
+                end
+            end
+        end
+    end)
+end
+
+local function buildCeilingAndDecor()
+    local halfX = ROOM_SIZE_X / 2
+    local halfZ = ROOM_SIZE_Z / 2
+    for x = -halfX + 0.5, halfX - 0.5, 1 do
+        for z = -halfZ + 0.5, halfZ - 0.5, 1 do
+            createTinyBlock(Vector3.new(x, ROOM_HEIGHT + 1, z), roomModel, "Pastel light blue")
+        end
+    end
+    for x = -halfX + 8, halfX - 8, 12 do
+        for z = -halfZ + 8, halfZ - 8, 12 do
+            local LP = Instance.new("Part", roomModel)
+            LP.Anchored = true
+            LP.Position = Vector3.new(x, ROOM_HEIGHT - 1, z)
+            LP.Size = Vector3.new(1, 1, 1)
+            LP.Transparency = 1
+            local pl = Instance.new("PointLight", LP)
+            pl.Range = 30
+            pl.Brightness = 1.2
+            pl.Color = Color3.fromRGB(255, 244, 214)
+        end
+    end
+end
+ 
+local function buildDecorations()
+    local halfX = ROOM_SIZE_X / 2
+    local halfZ = ROOM_SIZE_Z / 2
+    local colColors = {"Bright red", "Bright blue", "Bright yellow", "Bright green", "Hot pink"}
+    local offsets = {
+    Vector3.new(-halfX + 3, 1, -halfZ + 3),
+    Vector3.new(halfX - 3, 1, -halfZ + 3),
+    Vector3.new(-halfX + 3, 1, halfZ - 3),
+    Vector3.new(halfX - 3, 1, halfZ - 3),
+    }
+    for i, off in ipairs(offsets) do
+        for h = 1, 8 do
+            local colorName = colColors[((h + i) % #colColors) + 1]
+            createTinyBlock(Vector3.new(off.X, h, off.Z), roomModel, colorName)
+        end
+        local balloon = Instance.new("Part", roomModel)
+        balloon.Shape = Enum.PartType.Ball
+        balloon.Size = Vector3.new(3, 3, 3)
+        balloon.Position = Vector3.new(off.X, 9.5, off.Z)
+        balloon.Anchored = true
+        balloon.BrickColor = BrickColor.new(colColors[(i % #colColors) + 1] or "Hot pink")
+    end
+end
+ 
+local function createWallSigns()
+    local sign1 = Instance.new("Part", roomModel)
+    sign1.Name = "Sign_VenRegistrate"
+    sign1.Size = Vector3.new(20, 6, 0.5)
+    sign1.Anchored = true
+    sign1.Position = Vector3.new(0, 10, -(ROOM_SIZE_Z / 2) + 2.2)
+    sign1.BrickColor = BrickColor.new("Bright yellow")
+    local sg1 = Instance.new("SurfaceGui", sign1)
+    sg1.Name = "SG_Register"
+    sg1.Face = Enum.NormalId.Back
+    sg1.AlwaysOnTop = true
+    sg1.CanvasSize = Vector2.new(800, 240)
+    local tl1 = Instance.new("TextLabel", sg1)
+    tl1.Size = UDim2.new(1, 0, 1, 0)
+    tl1.BackgroundTransparency = 1
+    tl1.Text = "VEN AQUÍ\nY REGÍSTRATE"
+    tl1.TextScaled = true
+    tl1.Font = Enum.Font.SourceSansBold
+    tl1.TextColor3 = Color3.fromRGB(50, 50, 50)
+    tl1.TextStrokeTransparency = 0.5
+    tl1.TextYAlignment = Enum.TextYAlignment.Center
+    
+    local sign2 = Instance.new("Part", roomModel)
+    sign2.Name = "Sign_MejoresClasificaciones"
+    sign2.Size = Vector3.new(20, 6, 0.5)
+    sign2.Anchored = true
+    sign2.Position = Vector3.new(0, 10, (ROOM_SIZE_Z / 2) - 2.2)
+    sign2.BrickColor = BrickColor.new("Hot pink")
+    local sg2 = Instance.new("SurfaceGui", sign2)
+    sg2.Name = "SG_Mejores"
+    sg2.Face = Enum.NormalId.Front
+    sg2.AlwaysOnTop = true
+    sg2.CanvasSize = Vector2.new(800, 240)
+    local tl2 = Instance.new("TextLabel", sg2)
+    tl2.Size = UDim2.new(1, 0, 1, 0)
+    tl2.BackgroundTransparency = 1
+    tl2.Text = "MEJORES\nCLASIFICACIONES"
+    tl2.TextScaled = true
+    tl2.Font = Enum.Font.SourceSansBold
+    tl2.TextColor3 = Color3.fromRGB(255, 255, 255)
+    tl2.TextStrokeTransparency = 0.6
+    tl2.TextYAlignment = Enum.TextYAlignment.Center
+end
+ 
+local registerPodios = {}
+local leaderboardPodios = {}
+local function createPodiosBothSides()
+    local spacing = 10
+    local centerRegister = Vector3.new(0, 1, -(ROOM_SIZE_Z / 2) + 10)
+    for i = 1, 3 do
+        local base = Instance.new("Part", top3Model)
+        base.Size = Vector3.new(6, 1, 6)
+        base.Anchored = true
+        base.Position = centerRegister + Vector3.new((i - 2) * spacing, 0.5, 0)
+        base.BrickColor = BrickColor.new("Hot pink")
+        base.Name = "RegisterPodio_" .. i
+        Instance.new("CylinderMesh", base)
+        local detector = Instance.new("Part", detectorModel)
+        detector.Size = Vector3.new(4, 1.6, 4)
+        detector.Transparency = 1
+        detector.CanCollide = false
+        detector.Anchored = true
+        detector.Position = base.Position + Vector3.new(0, 1.3, 0)
+        detector.Name = "DetectorRegister_" .. i
+        table.insert(registerPodios, {part = base, side = "Register", index = i, detector = detector})
+    end
+    local centerLeaderboard = Vector3.new(0, 1, (ROOM_SIZE_Z / 2) - 10)
+    for i = 1, 3 do
+        local base = Instance.new("Part", top3Model)
+        base.Size = Vector3.new(6, 1, 6)
+        base.Anchored = true
+        base.Position = centerLeaderboard + Vector3.new((i - 2) * spacing, 0.5, 0)
+        base.BrickColor = BrickColor.new("Hot pink")
+        base.Name = "LeaderboardPodio_" .. i
+        Instance.new("CylinderMesh", base)
+        local detector = Instance.new("Part", detectorModel)
+        detector.Size = Vector3.new(4, 1.6, 4)
+        detector.Transparency = 1
+        detector.CanCollide = false
+        detector.Anchored = true
+        detector.Position = base.Position + Vector3.new(0, 1.3, 0)
+        detector.Name = "DetectorLeaderboard_" .. i
+        table.insert(leaderboardPodios, {part = base, side = "Leaderboard", index = i, detector = detector})
+    end
+end
+ 
+local isRoundActive = false
+local playersReady = {}
+local isTimerRunning = false
+local function countReady()
+    local n = 0
+    for _, v in pairs(playersReady) do
+        if v then n = n + 1 end
+    end
+    return n
+end
+ 
+local function startLobbyMusic()
+    ControlMusic:FireAllClients("play", LOBBY_MUSIC_ID, 0.5, true)
+end
+local function stopLobbyMusic()
+    ControlMusic:FireAllClients("stop")
+end
+
+local function playGlobalSound(id)
+    PlayGlobalSound:FireAllClients(id)
+end
+ 
+local function markPlayerReady(player, ready)
+    if not player or not player.Parent then return end
+    local uid = player.UserId
+    if ready then
+        if playersReady[uid] then return end
+        playersReady[uid] = true
+        if player.Character then
+            local head = player.Character:FindFirstChild("Head") or player.Character:FindFirstChild("HumanoidRootPart")
+            if head then
+                if head:FindFirstChild("ReadyBillboard") then head.ReadyBillboard:Destroy() end
+                local bg = Instance.new("BillboardGui", head)
+                bg.Name = "ReadyBillboard"
+                bg.Size = UDim2.new(0, 150, 0, 40)
+                bg.AlwaysOnTop = true
+                bg.StudsOffset = Vector3.new(0, 2.2, 0)
+                local label = Instance.new("TextLabel", bg)
+                label.Size = UDim2.new(1, 0, 1, 0)
+                label.BackgroundTransparency = 0.4
+                label.Text = "LISTO"
+                label.TextScaled = true
+                label.Font = Enum.Font.SourceSansBold
+                label.TextColor3 = Color3.fromRGB(255, 255, 255)
+                label.BackgroundColor3 = Color3.fromRGB(255, 100, 180)
+            end
+        end
+        if player.Character and player.Character:FindFirstChild("HumanoidRootPart") then
+            PlayGlobalSound:FireClient(player, STEP_SOUND_ID)
+        end
+    else
+        if not playersReady[uid] then return end
+        playersReady[uid] = nil
+        if player.Character then
+            local head = player.Character:FindFirstChild("Head") or player.Character:FindFirstChild("HumanoidRootPart")
+            if head and head:FindFirstChild("ReadyBillboard") then head.ReadyBillboard:Destroy() end
+        end
+    end
+end
+ 
+local function updateLeaderboardDisplay()
+    local ranking = {}
+    for _, pl in pairs(Players:GetPlayers()) do
+        local sc = 0
+        if pl:FindFirstChild("leaderstats") and pl.leaderstats:FindFirstChild("PreguntasCorrectas") then sc = pl.leaderstats.PreguntasCorrectas.Value end
+        table.insert(ranking, {player = pl, score = sc})
+    end
+    table.sort(ranking, function(a, b)
+        return a.score > b.score
+    end)
+    
+    leaderboardModel:ClearAllChildren()
+    local spacing = 10
+    local centerLeaderboard = Vector3.new(0, 1, (ROOM_SIZE_Z / 2) - 10)
+    for i = 1, 3 do
+        local rankInfo = ranking[i]
+        local podio = top3Model:FindFirstChild("LeaderboardPodio_" .. i)
+        if podio and rankInfo then
+            local avatar = Players:GetPlayerByUserId(rankInfo.player.UserId)
+            if avatar then
+                local character = avatar.Character
+                if character then
+                    local clone = character:Clone()
+                    clone.Name = "LeaderboardAvatar_" .. rankInfo.player.UserId
+                    for _, node in pairs(clone:GetDescendants()) do
+                        if node:IsA("Script") or node:IsA("LocalScript") or node:IsA("ModuleScript") then node:Destroy() end
+                        if node:IsA("Humanoid") then node:Destroy() end
+                        if node:IsA("Tool") then node:Destroy() end
+                    end
+                    clone.Parent = leaderboardModel
+                    local head = clone:FindFirstChild("Head") or clone:FindFirstChild("HumanoidRootPart")
+                    if head then
+                        for _, part in pairs(clone:GetDescendants()) do
+                            if part:IsA("BasePart") then
+                                part.Anchored = true
+                                part.CanCollide = false
+                            end
+                        end
+                        clone:SetPrimaryPartCFrame(CFrame.new(podio.Position + Vector3.new(0, 3, 0)))
+                        local crown = Instance.new("Part")
+                        crown.Shape = Enum.PartType.Ball
+                        crown.Size = Vector3.new(2, 2, 2)
+                        crown.Anchored = true
+                        crown.CanCollide = false
+                        crown.Material = Enum.Material.Gold
+                        crown.BrickColor = BrickColor.new("Bright yellow")
+                        crown.Name = "Crown"
+                        local crownWeld = Instance.new("WeldConstraint")
+                        crownWeld.Part0 = crown
+                        crownWeld.Part1 = head
+                        crownWeld.Parent = crown
+                        crown.Parent = clone
+                    end
+                end
+            end
+        end
+    end
+end
+ 
+local function startDetectorLoop()
+    spawn(function()
+        while true do
+            local currentOnRegisterDetector = {}
+            for _, pl in pairs(Players:GetPlayers()) do
+                if pl and pl.Parent and pl.Character and pl.Character:FindFirstChild("HumanoidRootPart") then
+                    local pos = pl.Character.HumanoidRootPart.Position
+                    local onRegister = false
+                    for _, pd in ipairs(registerPodios) do
+                        local det = pd.detector
+                        if det and det.Parent then
+                            local dist = (pos - det.Position).Magnitude
+                            if dist <= 4.5 then onRegister = true; break end
+                        end
+                    end
+                    if onRegister then currentOnRegisterDetector[pl.UserId] = true end
+                end
+            end
+            
+            for uid, _ in pairs(currentOnRegisterDetector) do
+                local pl = Players:GetPlayerByUserId(uid)
+                if pl then markPlayerReady(pl, true) end
+            end
+            
+            for uid, _ in pairs(playersReady) do
+                if not currentOnRegisterDetector[uid] then
+                    local pl = Players:GetPlayerByUserId(uid)
+                    if pl then markPlayerReady(pl, false) end
+                end
+            end
+            
+            local readyCount = countReady()
+            local totalPlayers = #Players:GetPlayers()
+            
+            if readyCount >= MIN_PLAYERS_TO_START and totalPlayers >= MIN_PLAYERS_TO_START and not isRoundActive and not isTimerRunning then
+                isTimerRunning = true
+                spawn(function()
+                    local timerPart = Instance.new("Part", timerModel)
+                    timerPart.Size = Vector3.new(10, 5, 0.5)
+                    timerPart.Anchored = true
+                    timerPart.Position = Vector3.new(0, 15, -(ROOM_SIZE_Z / 2) + 5)
+                    timerPart.BrickColor = BrickColor.new("Really black")
+                    timerPart.Name = "CountdownTimer"
+                    
+                    local sg = Instance.new("SurfaceGui", timerPart)
+                    sg.Face = Enum.NormalId.Back
+                    sg.AlwaysOnTop = true
+                    sg.CanvasSize = Vector2.new(400, 200)
+                    
+                    local tl = Instance.new("TextLabel", sg)
+                    tl.Size = UDim2.new(1, 0, 1, 0)
+                    tl.BackgroundTransparency = 1
+                    tl.TextScaled = true
+                    tl.Font = Enum.Font.SourceSansBold
+                    tl.TextColor3 = Color3.fromRGB(255, 255, 255)
+                    tl.TextStrokeTransparency = 0
+                    tl.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+                    
+                    for i = 10, 1, -1 do
+                        tl.Text = "JUEGO INICIA EN: " .. i .. "s"
+                        print("Timer: " .. i)
+                        wait(1)
+                        
+                        local currentReady = countReady()
+                        if currentReady < MIN_PLAYERS_TO_START then
+                            tl.Text = "CANCELADO - Faltan jugadores listos"
+                            wait(2)
+                            timerPart:Destroy()
+                            isTimerRunning = false
+                            return
+                        end
+                    end
+                    
+                    tl.Text = "¡INICIANDO!"
+                    wait(1)
+                    timerPart:Destroy()
+                    isTimerRunning = false
+                    
+                    stopLobbyMusic()
+                    playGlobalSound(GAME_START_SOUND_ID)
+                    startQuiz()
+                end)
+            end
+            wait(0.5)
+        end
+    end)
+end
+
+-- NUEVO: Variables y funciones para el juego de quiz
+local playerQuestions = {}
+local isQuizActive = false
+local blackboard = nil
+
+-- Función para generar una pregunta de matemáticas aleatoria
+local function generateQuestion()
+    local op = math.random(1, 3)
+    local num1 = math.random(1, 50)
+    local num2 = math.random(1, 50)
+    
+    local questionText = ""
+    local answer = 0
+    
+    if op == 1 then -- Suma
+        questionText = string.format("%d + %d = ?", num1, num2)
+        answer = num1 + num2
+    elseif op == 2 then -- Resta
+        if num1 < num2 then num1, num2 = num2, num1 end -- Asegurar resultado positivo
+        questionText = string.format("%d - %d = ?", num1, num2)
+        answer = num1 - num2
+    elseif op == 3 then -- Multiplicación
+        num1 = math.random(1, 12)
+        num2 = math.random(1, 12)
+        questionText = string.format("%d * %d = ?", num1, num2)
+        answer = num1 * num2
+    end
+    
+    return questionText, answer
+end
+
+-- Función para construir el aula
+local function buildClassroom(playerCount)
+    if quizRoomsModel:FindFirstChild("Classroom") then
+        quizRoomsModel:FindFirstChild("Classroom"):Destroy()
+    end
+    local classroom = Instance.new("Model", quizRoomsModel)
+    classroom.Name = "Classroom"
+    
+    -- Piso y paredes
+    local floor = Instance.new("Part", classroom)
+    floor.Size = Vector3.new(40, 1, 40)
+    floor.Position = Vector3.new(0, 0.5, 0)
+    floor.Anchored = true
+    floor.BrickColor = BrickColor.new("Tan")
+    
+    local blackboardPart = Instance.new("Part", blackboard)
+    blackboardPart.Size = Vector3.new(15, 8, 0.5)
+    blackboardPart.Position = Vector3.new(0, 6, -19.5)
+    blackboardPart.Anchored = true
+    blackboardPart.BrickColor = BrickColor.new("Institutional white") -- Pizarra blanca
+    blackboardPart.Name = "MainBlackboard"
+    
+    local sg = Instance.new("SurfaceGui", blackboardPart)
+    sg.Face = Enum.NormalId.Back
+    sg.AlwaysOnTop = true
+    sg.CanvasSize = Vector2.new(800, 400)
+    
+    local tl = Instance.new("TextLabel", sg)
+    tl.Size = UDim2.new(1, 0, 1, 0)
+    tl.BackgroundTransparency = 1
+    tl.Text = "Esperando jugadores..."
+    tl.TextScaled = true
+    tl.Font = Enum.Font.SourceSansBold
+    tl.TextColor3 = Color3.fromRGB(50, 50, 50)
+    tl.TextStrokeTransparency = 0.5
+    
+    -- Pupitres y sillas
+    local deskPositions = {}
+    local startX = -(playerCount / 2) * 5
+    for i = 1, playerCount do
+        local desk = Instance.new("Part", classroom)
+        desk.Size = Vector3.new(4, 2, 2)
+        desk.Position = Vector3.new(startX + (i-1)*5, 1, 5)
+        desk.Anchored = true
+        desk.BrickColor = BrickColor.new("Medium stone grey")
+        
+        local seat = Instance.new("Part", classroom)
+        seat.Size = Vector3.new(2, 1, 2)
+        seat.Position = Vector3.new(startX + (i-1)*5, 1, 8)
+        seat.Transparency = 1
+        seat.Anchored = true
+        seat.Name = "QuizSeat_" .. i
+        
+        table.insert(deskPositions, seat.Position)
+    end
+    
+    return deskPositions, tl
+end
+
+local function startQuiz()
+    if isRoundActive then return end
+    print("Iniciando quiz...")
+    isRoundActive = true
+    isQuizActive = true
+    
+    local readyPlayersList = {}
+    for uid, _ in pairs(playersReady) do
+        local player = Players:GetPlayerByUserId(uid)
+        if player and player.Character then
+            table.insert(readyPlayersList, player)
+        end
+    end
+    
+    if #readyPlayersList == 0 then return end
+    
+    local seats, blackboardTextLabel = buildClassroom(#readyPlayersList)
+    
+    for i, p in ipairs(readyPlayersList) do
+        p.Character:SetPrimaryPartCFrame(CFrame.new(seats[i].X, seats[i].Y + 2, seats[i].Z))
+        
+        playerQuestions[p.UserId] = {
+            correct = 0,
+            currentQuestion = nil,
+            currentAnswer = nil
+        }
+        
+        local question, answer = generateQuestion()
+        playerQuestions[p.UserId].currentQuestion = question
+        playerQuestions[p.UserId].currentAnswer = answer
+        
+        StartQuizSession:FireClient(p, blackboardTextLabel)
+        ShowQuestion:FireClient(p, question)
+        
+        markPlayerReady(p, false)
+    end
+    
+    blackboardTextLabel.Text = "¡El quiz ha comenzado!"
+    
+    spawn(function()
+        wait(ROUND_TIME)
+        if isQuizActive then
+            endQuiz("Tiempo terminado. Nadie ganó esta ronda.")
+        end
+    end)
+end
+
+-- Se cambia el evento de SubmitVote a SubmitAnswer
+SubmitAnswer.OnServerEvent:Connect(function(player, answer)
+    if not isQuizActive or not player or not player.Parent then return end
+    local playerData = playerQuestions[player.UserId]
+    if not playerData or not playerData.currentAnswer then return end
+    
+    if tonumber(answer) == playerData.currentAnswer then
+        playerData.correct = playerData.correct + 1
+        
+        local leaderstats = player:FindFirstChild("leaderstats")
+        if leaderstats then
+            local correctCount = leaderstats:FindFirstChild("PreguntasCorrectas")
+            if correctCount then
+                correctCount.Value = playerData.correct
+            end
+        end
+        
+        QuizResult:FireClient(player, "Correcto!", true)
+        
+        if playerData.correct >= QUESTIONS_TO_WIN then
+            local leaderstats = player:FindFirstChild("leaderstats")
+            if leaderstats then
+                local coins = leaderstats:FindFirstChild("Monedas")
+                if coins then
+                    coins.Value = coins.Value + 1
+                end
+            end
+            
+            endQuiz(player.Name .. " ha ganado la ronda! +1 Moneda!")
+        else
+            local question, newAnswer = generateQuestion()
+            playerData.currentQuestion = question
+            playerData.currentAnswer = newAnswer
+            ShowQuestion:FireClient(player, question)
+        end
+    else
+        QuizResult:FireClient(player, "Incorrecto, inténtalo de nuevo.", false)
+    end
+end)
+
+function endQuiz(message)
+    isQuizActive = false
+    isRoundActive = false
+    
+    for _, p in pairs(Players:GetPlayers()) do
+        EndQuiz:FireClient(p, message)
+        
+        local leaderstats = p:FindFirstChild("leaderstats")
+        if leaderstats and leaderstats:FindFirstChild("PreguntasCorrectas") then
+            leaderstats.PreguntasCorrectas.Value = 0
+        end
+        
+        if p.Character then
+            p.Character:SetPrimaryPartCFrame(CFrame.new(lobbySpawnLocation))
+        end
+    end
+    
+    if quizRoomsModel:FindFirstChild("Classroom") then
+        quizRoomsModel:FindFirstChild("Classroom"):Destroy()
+    end
+    
+    playerQuestions = {}
+    wait(5)
+    tryStartRound()
+end
+ 
+function tryStartRound()
+    if isRoundActive then return end
+    local cnt = #Players:GetPlayers()
+    if cnt < MIN_PLAYERS_TO_START then
+        for _, p in pairs(Players:GetPlayers()) do
+            -- ShowVotingGUI se reemplaza por mensajes en consola o en pantalla
+            print("Esperando más jugadores (" .. tostring(cnt) .. "/" .. tostring(MIN_PLAYERS_TO_START) .. ")...")
+        end
+        startLobbyMusic()
+        return
+    end
+    stopLobbyMusic()
+    playGlobalSound(GAME_START_SOUND_ID)
+    startQuiz()
+end
+ 
+local function processReceipt(receiptInfo)
+    local playerUserId = receiptInfo.PlayerId
+    local player = Players:GetPlayerByUserId(playerUserId)
+    if not player then return Enum.ProductPurchaseDecision.NotProcessedYet end
+    if receiptInfo.ProductId == DEV_PRODUCT_ID then
+        if player:FindFirstChild("leaderstats") and player.leaderstats:FindFirstChild("Monedas") then
+            player.leaderstats.Monedas.Value = player.leaderstats.Monedas.Value + 500
+        end
+        return Enum.ProductPurchaseDecision.PurchaseGranted
+    end
+    return Enum.ProductPurchaseDecision.NotProcessedYet
+end
+MarketplaceService.ProcessReceipt = processReceipt
+ 
+PromptPurchase.OnServerEvent:Connect(function(player)
+    if DEV_PRODUCT_ID == 12345678 then
+        print("Compras no configuradas. Por favor, contacta al desarrollador.")
+        return
+    end
+    MarketplaceService:PromptProductPurchase(player, DEV_PRODUCT_ID)
+end)
+ 
+buildFloorPattern()
+buildWallsAndPanel()
+buildCeilingAndDecor()
+buildDecorations()
+createWallSigns()
+createPodiosBothSides()
+ 
+if not panelModel:FindFirstChild("AvatarPanelCenter") then
+    local pc = Instance.new("Part", panelModel)
+    pc.Name = "AvatarPanelCenter"
+    pc.Size = Vector3.new(0.2, 0.2, 0.2)
+    pc.Transparency = 1
+    pc.Anchored = true
+    pc.CFrame = CFrame.new(0, 3, -(ROOM_SIZE_Z / 2) + 1.7)
+end
+ 
+startDetectorLoop()
+startLobbyMusic()
+spawn(updateLeaderboardDisplay)
+ 
+print("[QuizGame] Script del servidor iniciado correctamente.") 
+--[[
+================================================================================
+LOCAL SCRIPT (CLIENTE)
+-- Este script debe ser colocado en StarterPlayerScripts.
+================================================================================
+]]
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local Debris = game:GetService("Debris")
+local SoundService = game:GetService("SoundService")
+local Lighting = game:GetService("Lighting")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+local character = player.Character or player.CharacterAdded:Wait()
+
+-- ====== ESPERAR REMOTES ======
+local remotesFolder = ReplicatedStorage:WaitForChild("QuizRemotes")
+local PromptPurchase = remotesFolder:WaitForChild("PromptPurchase")
+local PlayIntroAnimation = remotesFolder:WaitForChild("PlayIntroAnimation")
+local ControlMusic = remotesFolder:WaitForChild("ControlMusic")
+local PlayGlobalSound = remotesFolder:WaitForChild("PlayGlobalSound")
+
+-- NUEVOS remotos para el juego de quiz
+local StartQuizSession = remotesFolder:WaitForChild("StartQuizSession")
+local ShowQuestion = remotesFolder:WaitForChild("ShowQuestion")
+local SubmitAnswer = remotesFolder:WaitForChild("SubmitAnswer")
+local QuizResult = remotesFolder:WaitForChild("QuizResult")
+local EndQuiz = remotesFolder:WaitForChild("EndQuiz")
+
+-- ====== CONFIG ======
+local BIWA_SOUND_ID = "rbxassetid://99345026012988" 
+
+-- ====== VARIABLES GLOBALES ======
+local quizGui = nil
+local introGui = nil
+local lobbyMusicSound = nil
+local questionLabel = nil
+local answerTextBox = nil
+local scoreLabel = nil
+local blackboardObject = nil
+
+-- ====== FUNCIONES DE SONIDO LOCALES ======
+ControlMusic.OnClientEvent:Connect(function(action, soundId, volume, loop)
+    if action == "play" then
+        if lobbyMusicSound and lobbyMusicSound.IsPlaying then return end
+        if lobbyMusicSound and lobbyMusicSound.Parent then lobbyMusicSound:Destroy() end
+        
+        lobbyMusicSound = Instance.new("Sound")
+        lobbyMusicSound.Name = "LobbyMusic"
+        lobbyMusicSound.SoundId = soundId
+        lobbyMusicSound.Looped = loop
+        lobbyMusicSound.Volume = volume or 0.3
+        lobbyMusicSound.Parent = workspace.CurrentCamera
+        lobbyMusicSound:Play()
+    elseif action == "stop" then
+        if lobbyMusicSound and lobbyMusicSound.IsPlaying then
+            lobbyMusicSound:Stop()
+            Debris:AddItem(lobbyMusicSound, 1)
+            lobbyMusicSound = nil
+        end
+    end
+end)
+
+PlayGlobalSound.OnClientEvent:Connect(function(soundId)
+    local s = Instance.new("Sound")
+    s.SoundId = soundId
+    s.Volume = 1
+    s.Looped = false
+    s.Parent = workspace.CurrentCamera
+    s:Play()
+    Debris:AddItem(s, 8)
+end)
+
+-- ====== FUNCIÓN: Crear GUI de Introducción Cinematográfica Completa ======
+local function createIntroGUI()
+    if introGui then introGui:Destroy() end
+    
+    introGui = Instance.new("ScreenGui")
+    introGui.Name = "IntroGUI"
+    introGui.Parent = playerGui
+    introGui.ResetOnSpawn = false
+    
+    -- Fondo que cubre toda la pantalla
+    local backgroundFrame = Instance.new("Frame")
+    backgroundFrame.Size = UDim2.new(1, 0, 1, 0)
+    backgroundFrame.Position = UDim2.new(0, 0, 0, 0)
+    backgroundFrame.BackgroundColor3 = Color3.fromRGB(10, 10, 20) -- Oscuro profundo
+    backgroundFrame.BackgroundTransparency = 0
+    backgroundFrame.BorderSizePixel = 0
+    backgroundFrame.ZIndex = 100
+    backgroundFrame.Parent = introGui
+    
+    -- Crear efecto de suelo agrietándose (múltiples líneas)
+    local crackLines = {}
+    for i = 1, 8 do
+        local crack = Instance.new("Frame")
+        crack.Size = UDim2.new(0, 6, 1, 0)
+        crack.Position = UDim2.new(math.random(10, 90) / 100, 0, 0, 0)
+        crack.BackgroundColor3 = Color3.fromRGB(200, 100, 50) -- Color tierra/roca
+        crack.BorderSizePixel = 0
+        crack.BackgroundTransparency = 1
+        crack.ZIndex = 102
+        crack.Parent = backgroundFrame
+        table.insert(crackLines, crack)
+    end
+    
+    -- Efecto de caída del jugador (silueta)
+    local fallingPlayer = Instance.new("Frame")
+    fallingPlayer.Size = UDim2.new(0, 60, 0, 120)
+    fallingPlayer.Position = UDim2.new(0.5, -30, -0.2, 0) -- Empieza arriba de la pantalla
+    fallingPlayer.BackgroundColor3 = Color3.fromRGB(50, 50, 100)
+    fallingPlayer.BackgroundTransparency = 0.3
+    fallingPlayer.BorderSizePixel = 0
+    fallingPlayer.ZIndex = 103
+    fallingPlayer.Parent = backgroundFrame
+    
+    -- Efectos de partículas de polvo/escombros
+    local debrisFrames = {}
+    for i = 1, 15 do
+        local debris = Instance.new("Frame")
+        debris.Size = UDim2.new(0, math.random(8, 20), 0, math.random(8, 20))
+        debris.Position = UDim2.new(math.random(), 0, math.random(), 0)
+        debris.BackgroundColor3 = Color3.fromHSV(0.1, 0.8, math.random(30, 80) / 100)
+        debris.BorderSizePixel = 0
+        debris.BackgroundTransparency = 0.4
+        debris.ZIndex = 101
+        debris.Parent = backgroundFrame
+        table.insert(debrisFrames, debris)
+    end
+    
+    -- Título principal con efectos
+    local titleLabel = Instance.new("TextLabel")
+    titleLabel.Size = UDim2.new(0.9, 0, 0.25, 0)
+    titleLabel.Position = UDim2.new(0.05, 0, 0.1, 0)
+    titleLabel.BackgroundTransparency = 1
+    titleLabel.Text = "LA ACADEMIA DE\nLOS CÁLCULOS"
+    titleLabel.TextColor3 = Color3.fromRGB(200, 50, 50) -- Rojo
+    titleLabel.TextScaled = true
+    titleLabel.Font = Enum.Font.SourceSansBold
+    titleLabel.TextStrokeTransparency = 0
+    titleLabel.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+    titleLabel.ZIndex = 104
+    titleLabel.Parent = backgroundFrame
+    titleLabel.TextTransparency = 1
+    
+    -- Subtítulo con efecto misterioso
+    local subtitleLabel = Instance.new("TextLabel")
+    subtitleLabel.Size = UDim2.new(0.8, 0, 0.15, 0)
+    subtitleLabel.Position = UDim2.new(0.1, 0, 0.4, 0)
+    subtitleLabel.BackgroundTransparency = 1
+    subtitleLabel.Text = "Prepárate para la prueba final..."
+    subtitleLabel.TextColor3 = Color3.fromRGB(150, 150, 200)
+    subtitleLabel.TextScaled = true
+    subtitleLabel.Font = Enum.Font.SourceSansItalic
+    subtitleLabel.ZIndex = 104
+    subtitleLabel.Parent = backgroundFrame
+    subtitleLabel.TextTransparency = 1
+    
+    -- Botón de continuar con estilo místico
+    local continueButton = Instance.new("TextButton")
+    continueButton.Size = UDim2.new(0.4, 0, 0.1, 0)
+    continueButton.Position = UDim2.new(0.3, 0, 0.8, 0)
+    continueButton.BackgroundColor3 = Color3.fromRGB(100, 50, 150) -- Púrpura místico
+    continueButton.Text = "ENTRAR AL MUNDO"
+    continueButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+    continueButton.TextScaled = true
+    continueButton.Font = Enum.Font.SourceSansBold
+    continueButton.BorderSizePixel = 2
+    continueButton.BorderColor3 = Color3.fromRGB(200, 100, 200)
+    continueButton.ZIndex = 104
+    continueButton.Parent = backgroundFrame
+    continueButton.BackgroundTransparency = 1
+    continueButton.TextTransparency = 1
+    
+    -- Efecto de portal/círculo mágico
+    local portalEffect = Instance.new("Frame")
+    portalEffect.Size = UDim2.new(0, 300, 0, 300)
+    portalEffect.Position = UDim2.new(0.5, -150, 0.5, -150)
+    portalEffect.BackgroundTransparency = 1
+    portalEffect.ZIndex = 101
+    portalEffect.Parent = backgroundFrame
+    
+    -- Crear círculos concéntricos para el portal
+    for i = 1, 5 do
+        local circle = Instance.new("Frame")
+        circle.Size = UDim2.new(0, i * 60, 0, i * 60)
+        circle.Position = UDim2.new(0.5, -(i * 30), 0.5, -(i * 30))
+        circle.BackgroundTransparency = 0.7
+        circle.BackgroundColor3 = Color3.fromHSV(0.7, 1, 1 - (i * 0.1))
+        circle.BorderSizePixel = 0
+        local corner = Instance.new("UICorner")
+        corner.CornerRadius = UDim.new(1, 0)
+        corner.Parent = circle
+        circle.Parent = portalEffect
+    end
+    
+    -- Reproducir sonido del biwa
+    local biwaSound = Instance.new("Sound")
+    biwaSound.Name = "BiwaIntroSound"
+    biwaSound.SoundId = BIWA_SOUND_ID
+    biwaSound.Volume = 0.8
+    biwaSound.Looped = false
+    biwaSound.Parent = backgroundFrame
+    
+    -- ====== SECUENCIA DE ANIMACIONES ======
+    local function startCinematicSequence()
+        -- Bloquea la cámara del jugador
+        local oldCamType = workspace.CurrentCamera.CameraType
+        workspace.CurrentCamera.CameraType = Enum.CameraType.Scriptable
+        
+        -- Reproducir sonido del biwa
+        biwaSound:Play()
+        
+        -- 1. Aparición del título con efecto dramático
+        wait(0.5)
+        local titleTween = TweenService:Create(titleLabel, 
+        TweenInfo.new(2, Enum.EasingStyle.Bounce, Enum.EasingDirection.Out), 
+        {TextTransparency = 0}
+        )
+        titleTween:Play()
+        
+        -- 2. Efecto de agrietamiento del suelo
+        wait(1)
+        for i, crack in ipairs(crackLines) do
+            spawn(function()
+                wait(i * 0.1)
+                local crackTween = TweenService:Create(crack, 
+                TweenInfo.new(0.8, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), 
+                {BackgroundTransparency = 0}
+                )
+                crackTween:Play()
+            end)
+        end
+        
+        -- 3. Caída del jugador
+        wait(1)
+        local fallTween = TweenService:Create(fallingPlayer, 
+        TweenInfo.new(2, Enum.EasingStyle.Quad, Enum.EasingDirection.In), 
+        {Position = UDim2.new(0.5, -30, 1.2, 0)} -- Cae hacia abajo
+        )
+        fallTween:Play()
+        
+        -- Rotar mientras cae
+        spawn(function()
+            for rotation = 0, 360, 10 do
+                fallingPlayer.Rotation = rotation
+                wait(0.05)
+            end
+        end)
+        
+        -- 4. Animación de escombros cayendo
+        for i, debris in ipairs(debrisFrames) do
+            spawn(function()
+                wait(math.random() * 0.5)
+                local debrisTween = TweenService:Create(debris, 
+                TweenInfo.new(math.random(2, 4), Enum.EasingStyle.Bounce), 
+                {
+                Position = UDim2.new(math.random(), 0, 1.2, 0),
+                BackgroundTransparency = 1,
+                Rotation = math.random(-360, 360)
+                }
+                )
+                debrisTween:Play()
+            end)
+        end
+        
+        -- 5. Aparición del subtítulo
+        wait(1.5)
+        local subtitleTween = TweenService:Create(subtitleLabel, 
+        TweenInfo.new(1.5, Enum.EasingStyle.Quart), 
+        {TextTransparency = 0}
+        )
+        subtitleTween:Play()
+        
+        -- 6. Efecto del portal giratorio
+        spawn(function()
+            while portalEffect.Parent do
+                portalEffect.Rotation = portalEffect.Rotation + 2
+                wait(0.05)
+            end
+        end)
+        
+        -- 7. Aparición del botón
+        wait(2)
+        local buttonTween = TweenService:Create(continueButton, 
+        TweenInfo.new(1, Enum.EasingStyle.Back, Enum.EasingDirection.Out), 
+        {BackgroundTransparency = 0, TextTransparency = 0}
+        )
+        buttonTween:Play()
+        
+        -- Efecto pulsante en el botón
+        spawn(function()
+            while continueButton.Parent do
+                local pulseTween1 = TweenService:Create(continueButton, 
+                TweenInfo.new(1, Enum.EasingStyle.Sine), 
+                {Size = UDim2.new(0.42, 0, 0.11, 0)}
+                )
+                pulseTween1:Play()
+                pulseTween1.Completed:Wait()
+                
+                if continueButton.Parent then
+                    local pulseTween2 = TweenService:Create(continueButton, 
+                    TweenInfo.new(1, Enum.EasingStyle.Sine), 
+                    {Size = UDim2.new(0.4, 0, 0.1, 0)}
+                    )
+                    pulseTween2:Play()
+                    pulseTween2.Completed:Wait()
+                end
+            end
+        end)
+    end
+    
+    -- Función para cerrar la intro con efecto
+    local function closeIntro()
+        -- Efecto de desvanecimiento dramático
+        local closeTween = TweenService:Create(backgroundFrame, 
+        TweenInfo.new(1.5, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), 
+        {BackgroundTransparency = 1}
+        )
+        closeTween:Play()
+        
+        -- Desvanecer todos los elementos
+        for _, element in pairs({titleLabel, subtitleLabel, continueButton, portalEffect, fallingPlayer}) do
+            if element and element.Parent then
+                local elementTween = TweenService:Create(element, 
+                TweenInfo.new(1.5, Enum.EasingStyle.Quad), 
+                {BackgroundTransparency = 1}
+                )
+                elementTween:Play()
+                
+                if element:IsA("TextLabel") or element:IsA("TextButton") then
+                    local textTween = TweenService:Create(element, 
+                    TweenInfo.new(1.5, Enum.EasingStyle.Quad), 
+                    {TextTransparency = 1}
+                    )
+                    textTween:Play()
+                end
+            end
+        end
+        
+        closeTween.Completed:Connect(function()
+            introGui:Destroy()
+            introGui = nil
+            
+            -- Devuelve la cámara al control del jugador
+            workspace.CurrentCamera.CameraType = Enum.CameraType.Custom
+        end)
+    end
+    
+    continueButton.MouseButton1Click:Connect(closeIntro)
+    
+    -- Auto-cerrar después de 15 segundos si no se hace clic
+    spawn(function()
+        wait(15)
+        if introGui and introGui.Parent then closeIntro() end
+    end)
+    
+    -- Iniciar la secuencia cinematográfica
+    spawn(startCinematicSequence)
+end
+
+-- NUEVO: Función para crear la GUI del quiz
+local function createQuizGUI()
+    if quizGui then quizGui:Destroy() end
+    
+    quizGui = Instance.new("ScreenGui")
+    quizGui.Name = "QuizGUI"
+    quizGui.Parent = playerGui
+    quizGui.ResetOnSpawn = false
+    
+    local mainFrame = Instance.new("Frame", quizGui)
+    mainFrame.Size = UDim2.new(0.3, 0, 0.25, 0)
+    mainFrame.Position = UDim2.new(0.35, 0, 0.7, 0)
+    mainFrame.BackgroundColor3 = Color3.fromRGB(50, 50, 70)
+    mainFrame.BackgroundTransparency = 0.1
+    mainFrame.BorderSizePixel = 2
+    mainFrame.BorderColor3 = Color3.fromRGB(255, 255, 255)
+    
+    local titleLabel = Instance.new("TextLabel", mainFrame)
+    titleLabel.Size = UDim2.new(1, 0, 0.2, 0)
+    titleLabel.Position = UDim2.new(0, 0, 0, 0)
+    titleLabel.BackgroundColor3 = Color3.fromRGB(255, 100, 180)
+    titleLabel.Text = "📝 QUIZ DE MATEMÁTICAS"
+    titleLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+    titleLabel.TextScaled = true
+    titleLabel.Font = Enum.Font.SourceSansBold
+    
+    local questionLabel = Instance.new("TextLabel", mainFrame)
+    questionLabel.Name = "QuestionLabel"
+    questionLabel.Size = UDim2.new(1, 0, 0.3, 0)
+    questionLabel.Position = UDim2.new(0, 0, 0.2, 0)
+    questionLabel.BackgroundTransparency = 1
+    questionLabel.Text = "Cargando pregunta..."
+    questionLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+    questionLabel.TextScaled = true
+    questionLabel.Font = Enum.Font.SourceSans
+    
+    local answerTextBox = Instance.new("TextBox", mainFrame)
+    answerTextBox.Name = "AnswerTextBox"
+    answerTextBox.Size = UDim2.new(0.9, 0, 0.2, 0)
+    answerTextBox.Position = UDim2.new(0.05, 0, 0.55, 0)
+    answerTextBox.BackgroundColor3 = Color3.fromRGB(200, 200, 200)
+    answerTextBox.Text = ""
+    answerTextBox.PlaceholderText = "Escribe tu respuesta..."
+    answerTextBox.TextColor3 = Color3.fromRGB(0, 0, 0)
+    answerTextBox.Font = Enum.Font.SourceSans
+    
+    local submitButton = Instance.new("TextButton", mainFrame)
+    submitButton.Size = UDim2.new(0.4, 0, 0.15, 0)
+    submitButton.Position = UDim2.new(0.3, 0, 0.8, 0)
+    submitButton.BackgroundColor3 = Color3.fromRGB(100, 150, 255)
+    submitButton.Text = "ENVIAR"
+    submitButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+    submitButton.TextScaled = true
+    submitButton.Font = Enum.Font.SourceSansBold
+    
+    submitButton.MouseButton1Click:Connect(function()
+        if answerTextBox.Text ~= "" then
+            SubmitAnswer:FireServer(answerTextBox.Text)
+            answerTextBox.Text = ""
+        end
+    end)
+    
+    local resultLabel = Instance.new("TextLabel", mainFrame)
+    resultLabel.Name = "ResultLabel"
+    resultLabel.Size = UDim2.new(1, 0, 0.15, 0)
+    resultLabel.Position = UDim2.new(0, 0, 0.7, 0)
+    resultLabel.BackgroundTransparency = 1
+    resultLabel.Text = ""
+    resultLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+    resultLabel.Font = Enum.Font.SourceSans
+    
+    local scoreLabel = Instance.new("TextLabel", mainFrame)
+    scoreLabel.Name = "ScoreLabel"
+    scoreLabel.Size = UDim2.new(1, 0, 0.15, 0)
+    scoreLabel.Position = UDim2.new(0, 0, 0.9, 0)
+    scoreLabel.BackgroundTransparency = 1
+    scoreLabel.Text = "Puntaje: 0/10"
+    scoreLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+    scoreLabel.Font = Enum.Font.SourceSans
+    
+    return questionLabel, answerTextBox, resultLabel, scoreLabel
+end
+
+-- ====== MANEJO DE EVENTOS DEL SERVIDOR ======
+
+StartQuizSession.OnClientEvent:Connect(function()
+    local qL, aTB, rL, sL = createQuizGUI()
+    questionLabel = qL
+    answerTextBox = aTB
+    resultLabel = rL
+    scoreLabel = sL
+
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    if humanoid then
+        humanoid.WalkSpeed = 0
+        humanoid.JumpPower = 0
+    end
+    
+    local blackboardModel = workspace:FindFirstChild("QuizGame"):FindFirstChild("Blackboard")
+    if blackboardModel then
+        blackboardObject = blackboardModel:FindFirstChild("MainBlackboard")
+    end
+end)
+
+ShowQuestion.OnClientEvent:Connect(function(question)
+    if questionLabel then
+        questionLabel.Text = question
+    end
+    if blackboardObject and blackboardObject:FindFirstChild("SurfaceGui"):FindFirstChild("TextLabel") then
+        blackboardObject.SurfaceGui.TextLabel.Text = question
+    end
+end)
+
+QuizResult.OnClientEvent:Connect(function(message, isCorrect)
+    if resultLabel then
+        resultLabel.Text = message
+        if isCorrect then
+            resultLabel.TextColor3 = Color3.fromRGB(50, 255, 50)
+            local currentScore = player.leaderstats.PreguntasCorrectas.Value
+            if scoreLabel then
+                scoreLabel.Text = "Puntaje: " .. tostring(currentScore) .. "/10"
+            end
+        else
+            resultLabel.TextColor3 = Color3.fromRGB(255, 50, 50)
+        end
+        spawn(function()
+            wait(2)
+            if resultLabel and resultLabel.Parent then
+                resultLabel.Text = ""
+            end
+        end)
+    end
+end)
+
+EndQuiz.OnClientEvent:Connect(function(message)
+    if quizGui then
+        quizGui:Destroy()
+        quizGui = nil
+    end
+
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    if humanoid then
+        humanoid.WalkSpeed = 16
+        humanoid.JumpPower = 50
+    end
+    
+    -- Muestra un mensaje final al usuario
+    local finalMessageGui = Instance.new("ScreenGui", playerGui)
+    local msgFrame = Instance.new("Frame", finalMessageGui)
+    msgFrame.Size = UDim2.new(0.5, 0, 0.2, 0)
+    msgFrame.Position = UDim2.new(0.25, 0, 0.4, 0)
+    msgFrame.BackgroundColor3 = Color3.fromRGB(50, 50, 70)
+    msgFrame.BorderSizePixel = 2
+    
+    local msgLabel = Instance.new("TextLabel", msgFrame)
+    msgLabel.Size = UDim2.new(1, 0, 1, 0)
+    msgLabel.BackgroundTransparency = 1
+    msgLabel.Text = message
+    msgLabel.TextScaled = true
+    msgLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+    msgLabel.Font = Enum.Font.SourceSansBold
+    
+    spawn(function()
+        wait(5)
+        if finalMessageGui and finalMessageGui.Parent then
+            finalMessageGui:Destroy()
+        end
+    end)
+end)
+
+PlayIntroAnimation.OnClientEvent:Connect(function()
+    wait(1)
+    createIntroGUI()
+end)
+
+print("[QuizGame] LocalScript iniciado correctamente.")
